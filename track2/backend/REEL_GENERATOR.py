@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw, ImageFont
 load_dotenv()
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 IMAGEN_URL = "https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-fast-generate-001:predict"
-PEXELS_KEY = os.getenv("PEXELS_API_KEY", "HjkZbKwcJ0cbMs4ZHKyeFqdgconxpcpYqdQONITtBtnG86Eoo7CEaglr")
+PEXELS_KEY = os.getenv("PEXELS_API_KEY", "")
 OUTPUT_DIR = Path("reels_output")
 OUTPUT_DIR.mkdir(exist_ok=True)
 

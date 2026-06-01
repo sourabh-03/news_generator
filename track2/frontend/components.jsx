@@ -122,7 +122,7 @@ function TopBar({
           <input
             type="password"
             value={apiKey}
-            placeholder="Paste Gemini API key"
+            placeholder="Gemini key (optional — server uses .env)"
             onChange={(e) => setApiKey(e.target.value)}
             disabled={isRunning}
             spellCheck={false}
@@ -154,10 +154,10 @@ function TopBar({
 
 /* ---------------- Pipeline status bar ---------------- */
 const PIPELINE_META = [
-  { key: "trends", label: "Trend Discovery", icon: "trending" },
-  { key: "scripts", label: "Script Generation", icon: "file" },
-  { key: "virality", label: "Virality Prediction", icon: "gauge" },
-  { key: "package", label: "Content Package", icon: "package" },
+  { key: "trends", label: "Trend Discovery", icon: "trending", hint: "Scraping HN + Google News… (~40s)" },
+  { key: "scripts", label: "Script Generation", icon: "file",   hint: "Gemini writing scripts…" },
+  { key: "virality", label: "Virality Prediction", icon: "gauge", hint: "Scoring with XGBoost…" },
+  { key: "package", label: "Content Package", icon: "package", hint: "Packaging output…" },
 ];
 
 function StepDot({ status }) {
@@ -186,6 +186,8 @@ function PipelineBar({ pipeline, errors }) {
                   <span>
                     {status === "error"
                       ? errors[s.key] || "Error"
+                      : status === "running"
+                      ? (s.hint || "Running…")
                       : status[0].toUpperCase() + status.slice(1)}
                   </span>
                 </div>
@@ -230,13 +232,10 @@ function EmptyState({ onSample, isRunning }) {
           </div>
         ))}
       </div>
-      <button className="btn btn-ghost" onClick={onSample} disabled={isRunning}>
-        <Icon name="eye" size={16} />
-        <span>View sample run</span>
-      </button>
-      <p className="empty-note">
-        No key? Preview the full dashboard with sample data — no API call.
-      </p>
+      <div style={{display:"flex",alignItems:"center",gap:8,marginTop:8,padding:"12px 18px",borderRadius:10,background:"rgba(124,108,255,0.1)",border:"1px solid rgba(124,108,255,0.25)",color:"#a78bfa",fontSize:13,fontWeight:600}}>
+        <span>👆</span>
+        <span>Select a niche from the dropdown above, then click <strong>Generate</strong></span>
+      </div>
     </div>
   );
 }

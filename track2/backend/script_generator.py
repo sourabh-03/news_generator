@@ -119,7 +119,26 @@ short-form creators (YouTube Shorts, Instagram Reels, TikTok) and professional
 LinkedIn content. Your scripts are punchy, fact-dense, and optimised for
 maximum watch-time and shareability."""
 
-def build_prompt(trends: list[dict]) -> str:
+
+def _get_few_shot_block(trends: list[dict]) -> str:
+    """
+    Fetch real Instagram caption examples relevant to the current trends
+    from the Instagram corpus (built by train_from_instagram.py).
+    Returns a formatted block to inject into the prompt.
+    """
+    try:
+        from caption_trainer import get_relevant_examples, format_few_shot_block
+        phrase = trends[0].get("phrase", "") if trends else ""
+        niche  = trends[0].get("niche",  "") if trends else ""
+        examples = get_relevant_examples(phrase, niche, n=4)
+        if examples:
+            return format_few_shot_block(examples, label="Instagram captions from this niche")
+    except Exception:
+        pass
+    return ""
+
+
+def build_prompt(trends: list[dict], n_variants: int = 1) -> str:
     trend_block = json.dumps(
         [
             {
@@ -137,29 +156,41 @@ def build_prompt(trends: list[dict]) -> str:
         indent=2,
     )
 
-    return f"""{SYSTEM_CONTEXT}
+    few_shot = _get_few_shot_block(trends)
 
+    variants_instruction = ""
+    if n_variants > 1:
+        variants_instruction = f"""
+IMPORTANT: For EACH trend, generate {n_variants} DISTINCT variants.
+Return a flat JSON array with {len(trends) * n_variants} objects total.
+Each object must include a "variant_num" field (1, 2, or {n_variants}) and
+"phrase" matching the trend. Vary the hook style, tone, and angle across variants.
+"""
+
+    return f"""{SYSTEM_CONTEXT}
+{few_shot}
 Below are trending topics detected RIGHT NOW using real-time data.
 For EACH trend, generate ALL of the following in a single JSON response.
-
+{variants_instruction}
 TRENDS:
 {trend_block}
 
-OUTPUT FORMAT — return a JSON array with one object per trend:
+OUTPUT FORMAT — return a JSON array with one object per trend{' per variant' if n_variants > 1 else ''}:
 [
   {{
     "phrase": "exact phrase from input",
-    "hook": "Opening line — must grab attention in first 3 seconds. Use a bold claim, surprising stat, or provocative question. Max 2 sentences.",
+    {"\"variant_num\": 1," if n_variants > 1 else ""}
+    "hook": "Opening line — must grab attention in first 3 seconds. Use a SPECIFIC number, stat, or surprising fact. Max 2 sentences.",
     "story": "The narrative body — context, why it matters now, one concrete example or case. 4-6 sentences. Conversational tone.",
     "insights": ["Insight 1 — specific, memorable, tweetable", "Insight 2", "Insight 3"],
-    "cta": "Single clear call to action. E.g. 'Follow for daily AI breakdowns' or 'Comment your take below.'",
+    "cta": "Single clear call to action that creates urgency. Use words like 'follow', 'comment', 'save', 'tag'.",
     "estimated_duration_seconds": 45,
-    "linkedin_post": "Full LinkedIn post. Professional but human tone. Start with a hook line (no 'I am excited to share'). Include the story, 2-3 insights as short paragraphs, end with a question to drive comments. 150-200 words.",
+    "linkedin_post": "Full LinkedIn post. Professional but human tone. Start with a bold hook (no 'I am excited to share'). Include the story, 2-3 insights as short paragraphs, end with a question to drive comments. 150-200 words.",
     "linkedin_hashtags": ["#AI", "#Startups"],
-    "instagram_caption": "Instagram caption. Casual, energetic. 2-3 short punchy sentences. End with a question or engagement prompt. 40-60 words.",
+    "instagram_caption": "Instagram caption. Casual, energetic, human. 2-3 short punchy sentences. Include 1 emoji. End with a direct question to drive comments. 40-60 words. Write like a real person, not a press release.",
     "instagram_hashtags": ["#AItools", "#CreatorEconomy"],
-    "thumbnail_title": "5 words max. Bold statement or number hook.",
-    "thumbnail_subtitle": "3-4 words. Adds context."
+    "thumbnail_title": "5 words max. Bold number or power word.",
+    "thumbnail_subtitle": "3-4 words. Adds curiosity."
   }}
 ]
 
@@ -168,6 +199,8 @@ Rules:
 - insights must be a list of exactly 3 strings.
 - linkedin_hashtags: 3-5 tags. instagram_hashtags: 8-12 tags.
 - estimated_duration_seconds: integer between 30 and 60.
+- instagram_caption MUST feel human and conversational, not corporate.
+- hook MUST contain a specific number or statistic.
 - Return ONLY the JSON array. No markdown fences, no explanation."""
 
 
@@ -251,27 +284,73 @@ def parse_gemini_response(raw: str, trends: list[dict]) -> list[GeneratedContent
 def generate_scripts(
     trends: list[dict],
     top_n: int = 3,
+    n_variants: int = 1,
+    auto_rank: bool = False,
 ) -> list[GeneratedContent]:
     """
-    trends: list of dicts from trend_agent.trends_to_json() or TrendCandidate.to_dict()
-    top_n:  how many trends to generate scripts for (top by score)
+    trends:      list of dicts from trend_agent
+    top_n:       how many trends to generate scripts for
+    n_variants:  generate N variants per trend and optionally auto-rank
+    auto_rank:   if True + n_variants>1, score all variants and return only winners
     """
     if not GEMINI_KEY:
         raise EnvironmentError("GEMINI_API_KEY not set in environment / .env")
 
-    # Take top_n by score
     sorted_trends = sorted(trends, key=lambda t: t.get("score", 0), reverse=True)
-    selected = sorted_trends[:top_n]
+    selected      = sorted_trends[:top_n]
 
-    print(f"\n[ScriptGen] Generating scripts for {len(selected)} trends in one Gemini call...")
+    print(f"\n[ScriptGen] Generating {n_variants} variant(s) for {len(selected)} trends...")
     for t in selected:
         print(f"  → [{t.get('score', 0):5.1f}] {t.get('phrase', '').title()}")
 
-    prompt = build_prompt(selected)
+    prompt = build_prompt(selected, n_variants=n_variants)
     raw    = call_gemini(prompt)
     results = parse_gemini_response(raw, selected)
 
     print(f"[ScriptGen] Generated {len(results)} content packages")
+
+    # Auto-rank: if multiple variants requested, score each and keep winners only
+    if auto_rank and n_variants > 1:
+        try:
+            from caption_trainer import rank_variants
+            # Group by phrase, rank within each group, keep best
+            groups: dict[str, list] = {}
+            for s in results:
+                groups.setdefault(s.trend_phrase, []).append(s.to_dict())
+
+            winners = []
+            for phrase, variants in groups.items():
+                trend_ctx = next((t for t in selected if t.get("phrase") == phrase), {})
+                ranked    = rank_variants(variants, trend=trend_ctx)
+                winner_d  = ranked["winner"]
+                # Re-wrap as GeneratedContent
+                gc = GeneratedContent(
+                    trend_phrase    = winner_d.get("trend_phrase", phrase),
+                    trend_score     = winner_d.get("trend_score", 0),
+                    niche           = winner_d.get("niche", ""),
+                    urgency         = winner_d.get("urgency", "rising"),
+                    why_trending    = winner_d.get("why_trending", ""),
+                    content_angle   = winner_d.get("content_angle", ""),
+                    target_audience = winner_d.get("target_audience", ""),
+                    hook            = winner_d.get("hook", ""),
+                    story           = winner_d.get("story", ""),
+                    insights        = winner_d.get("insights", []),
+                    cta             = winner_d.get("cta", ""),
+                    estimated_duration_seconds = int(winner_d.get("estimated_duration_seconds", 45)),
+                    linkedin_post      = winner_d.get("linkedin_post", ""),
+                    linkedin_hashtags  = winner_d.get("linkedin_hashtags", []),
+                    instagram_caption  = winner_d.get("instagram_caption", ""),
+                    instagram_hashtags = winner_d.get("instagram_hashtags", []),
+                    thumbnail_title    = winner_d.get("thumbnail_title", ""),
+                    thumbnail_subtitle = winner_d.get("thumbnail_subtitle", ""),
+                )
+                gc._variant_scores = ranked["scores"]
+                winners.append(gc)
+            print(f"[ScriptGen] Auto-ranked → returning {len(winners)} winners")
+            return winners
+        except Exception as e:
+            print(f"[ScriptGen] Auto-rank failed ({e}), returning all variants")
+
     return results
 
 

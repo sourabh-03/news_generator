@@ -182,8 +182,11 @@ function App() {
         ) : (
           <div className="results">
             <TrendsSection trends={trends} />
-            <ScriptsSection scripts={scripts} trends={trends} virality={virality} />
-            <ViralitySection virality={virality} trends={trends} />
+            <ScriptsSection
+              scripts={scripts} trends={trends} virality={virality}
+              onScriptsUpdate={(ranked) => setScripts(ranked)}
+            />
+            <ViralitySection virality={virality} trends={trends} scripts={scripts} />
           </div>
         )}
       </div>

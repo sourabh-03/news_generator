@@ -53,6 +53,12 @@ class ScriptRequest(BaseModel):
     trends: list[dict]
     top_n: int = 3
 
+class RankedScriptRequest(BaseModel):
+    niche: str = "artificial intelligence"
+    trends: list[dict]
+    top_n: int = 3
+    n_variants: int = 3   # generate this many variants per trend
+
 class ViralityRequest(BaseModel):
     scripts: list[dict]
 
@@ -107,6 +113,50 @@ def api_scripts(req: ScriptRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/scripts-ranked")
+def api_scripts_ranked(req: RankedScriptRequest):
+    """
+    Stage 2 (enhanced) — Generate n_variants per trend, score each with
+    XGBoost, return only the winner per trend + all variant scores.
+    Uses real Instagram examples as few-shot in the prompt.
+    """
+    from script_generator import generate_scripts
+    try:
+        scripts = generate_scripts(
+            req.trends, top_n=req.top_n,
+            n_variants=req.n_variants, auto_rank=True
+        )
+        result = []
+        for s in scripts:
+            d = s.to_dict()
+            flat = {
+                "trend_phrase":    d["trend_phrase"],
+                "trend_score":     d["trend_score"],
+                "niche":           d["niche"],
+                "urgency":         d["urgency"],
+                "why_trending":    d["why_trending"],
+                "content_angle":   d["content_angle"],
+                "target_audience": d["target_audience"],
+                "hook":            d["reel_script"]["hook"],
+                "story":           d["reel_script"]["story"],
+                "insights":        d["reel_script"]["insights"],
+                "cta":             d["reel_script"]["cta"],
+                "estimated_duration_seconds": d["reel_script"]["estimated_duration_seconds"],
+                "linkedin_post":      d["linkedin"]["post"],
+                "linkedin_hashtags":  d["linkedin"]["hashtags"],
+                "instagram_caption":  d["instagram"]["caption"],
+                "instagram_hashtags": d["instagram"]["hashtags"],
+                "thumbnail_title":    d["thumbnail"]["title"],
+                "thumbnail_subtitle": d["thumbnail"]["subtitle"],
+                # Variant ranking info
+                "variant_scores":  getattr(s, "_variant_scores", []),
+            }
+            result.append(flat)
+        return {"scripts": result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/virality")
 def api_virality(req: ViralityRequest):
     """Stage 3 — XGBoost virality scoring with engagement predictions."""
@@ -143,7 +193,75 @@ def api_virality(req: ViralityRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-PEXELS_KEY = os.getenv("PEXELS_API_KEY", "HjkZbKwcJ0cbMs4ZHKyeFqdgconxpcpYqdQONITtBtnG86Eoo7CEaglr")
+# ---------------------------------------------------------------------------
+# Feedback loop endpoints
+# ---------------------------------------------------------------------------
+class FeedbackRequest(BaseModel):
+    script:          dict
+    predicted_score: float
+    actual_views:    int
+    actual_likes:    int
+    actual_shares:   int
+    actual_saves:    int
+    platform:        str = "instagram"
+
+@app.post("/api/feedback")
+def api_feedback(req: FeedbackRequest):
+    """
+    Log real post performance after publishing.
+    Pass the script dict + actual engagement numbers.
+    Automatically triggers model retrain every 25 records.
+    """
+    from feedback_store import append, stats
+    try:
+        record = append(
+            script          = req.script,
+            predicted_score = req.predicted_score,
+            actual_views    = req.actual_views,
+            actual_likes    = req.actual_likes,
+            actual_shares   = req.actual_shares,
+            actual_saves    = req.actual_saves,
+            platform        = req.platform,
+        )
+        return {
+            "saved":       True,
+            "record_id":   record["id"],
+            "real_label":  record["real_label"],
+            "delta":       record["delta"],
+            "feedback_stats": stats(),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/retrain")
+def api_retrain():
+    """Manually trigger model retrain blending all real feedback data."""
+    from virality_model import train_model
+    try:
+        _, mae, r2, cv_mae, cv_std = train_model()
+        # Invalidate cached model so next predict() loads fresh weights
+        global _virality_model
+        _virality_model = None
+        return {
+            "retrained": True,
+            "test_mae":  round(mae, 2),
+            "r2":        round(r2, 4),
+            "cv_mae":    round(cv_mae, 2),
+            "cv_std":    round(cv_std, 2),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/feedback/stats")
+def api_feedback_stats():
+    """Return stats on collected real feedback data."""
+    from feedback_store import stats
+    return stats()
+
+
+PEXELS_KEY = os.getenv("PEXELS_API_KEY", "")
 
 class ImageRequest(BaseModel):
     prompt: str
@@ -235,6 +353,55 @@ def api_generate_image(req: ImageRequest):
     raise HTTPException(status_code=503, detail="Image unavailable — try again shortly")
 
 
+@app.get("/api/social/status")
+def social_status():
+    """Check which social platforms are configured."""
+    from social_poster import get_config_status
+    return get_config_status()
+
+
+class InstagramPostRequest(BaseModel):
+    caption:   str
+    hashtags:  list[str] = []
+    image_url: str = ""   # data URL or Pexels URL
+
+class LinkedInPostRequest(BaseModel):
+    text:      str
+    hashtags:  list[str] = []
+    image_url: str = ""
+
+@app.post("/api/post/instagram")
+def api_post_instagram(req: InstagramPostRequest):
+    from social_poster import post_to_instagram
+    result = post_to_instagram(
+        caption   = req.caption,
+        hashtags  = req.hashtags,
+        image_url = req.image_url or None,
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Post failed"))
+    return result
+
+@app.post("/api/post/linkedin")
+def api_post_linkedin(req: LinkedInPostRequest):
+    from social_poster import post_to_linkedin
+    result = post_to_linkedin(
+        text      = req.text,
+        hashtags  = req.hashtags,
+        image_url = req.image_url or None,
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Post failed"))
+    return result
+
+
+# Serve saved images (for Instagram image hosting)
+from fastapi.staticfiles import StaticFiles as _SF
+_files_dir = Path(__file__).parent / "reels_output"
+_files_dir.mkdir(exist_ok=True)
+app.mount("/files", _SF(directory=str(_files_dir), html=False), name="files")
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -243,14 +410,14 @@ def health():
 # ---------------------------------------------------------------------------
 # Serve the React frontend (must be registered LAST)
 # ---------------------------------------------------------------------------
-FRONTEND = Path(__file__).parent / "app" / "ai-generator-app"
+FRONTEND = Path(__file__).parent.parent / "frontend"
 
 if FRONTEND.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND), html=True), name="frontend")
 else:
     @app.get("/")
     def root():
-        return {"message": "Frontend not found. Place it at app/ai-generator-app/"}
+        return {"message": "Frontend not found. Place it at track2/frontend/"}
 
 
 if __name__ == "__main__":
